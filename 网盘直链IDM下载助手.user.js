@@ -1,22 +1,21 @@
 // ==UserScript==
 // @name         网盘直链IDM下载助手
 // @namespace    https://github.com/
-// @version      1.0.0
-// @description  智能识别百度网盘、夸克网盘等下载界面的API直连，自动唤醒IDM扩展进行下载
+// @version      2.0.0
+// @description  智能识别百度网盘、夸克网盘下载界面的API直连，通过实时劫持网络请求获取真实下载链接，自动触发IDM下载
 // @author       Your Name
 // @match        *://pan.baidu.com/*
 // @match        *://pan.quark.cn/*
 // @match        *://drive.quark.cn/*
-// @match        *://www.aliyundrive.com/*
-// @match        *://www.123pan.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_setClipboard
 // @grant        unsafeWindow
-// @run-at       document-end
+// @run-at       document-start
 // @connect      *
 // ==/UserScript==
 
@@ -26,10 +25,10 @@
     const CONFIG = {
         debug: true,
         autoTrigger: true,
-        idmDelay: 1000,
+        idmDelay: 500,
         maxRetries: 3,
         userAgents: {
-            baidu: 'netdisk;P2SP;3.0.20.73',
+            baidu: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 netdisk;P2SP;3.0.20.73',
             quark: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             default: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         }
@@ -38,23 +37,35 @@
     const UTILS = {
         log: function(...args) {
             if (CONFIG.debug) {
-                console.log('[网盘直链IDM助手]', ...args);
+                console.log('%c[网盘直链IDM助手]', 'color: #4CAF50; font-weight: bold;', ...args);
             }
         },
         error: function(...args) {
-            console.error('[网盘直链IDM助手]', ...args);
-            GM_notification({
-                title: '网盘直链IDM助手',
-                text: args.join(' '),
-                timeout: 5000
-            });
+            console.error('%c[网盘直链IDM助手]', 'color: #f44336; font-weight: bold;', ...args);
+            try {
+                GM_notification({
+                    title: '网盘直链IDM助手',
+                    text: args.join(' '),
+                    timeout: 5000
+                });
+            } catch (e) {
+                console.error('通知失败:', e);
+            }
+        },
+        info: function(...args) {
+            if (CONFIG.debug) {
+                console.log('%c[网盘直链IDM助手]', 'color: #2196F3; font-weight: bold;', ...args);
+            }
         },
         sleep: function(ms) {
             return new Promise(resolve => setTimeout(resolve, ms));
         },
-        getCookies: function(domain) {
-            const cookies = document.cookie.split(';').map(c => c.trim());
-            return cookies.filter(c => !c.startsWith('__')).join('; ');
+        getCookies: function() {
+            try {
+                return document.cookie;
+            } catch (e) {
+                return '';
+            }
         },
         getQueryParam: function(name, url) {
             url = url || window.location.href;
@@ -63,928 +74,516 @@
             return results === null ? null : decodeURIComponent(results[1].replace(/\+/g, ' '));
         },
         formatFileSize: function(bytes) {
-            if (bytes === 0) return '0 Bytes';
+            if (!bytes || bytes === 0) return '0 Bytes';
             const k = 1024;
             const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
             const i = Math.floor(Math.log(bytes) / Math.log(k));
             return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        },
+        extractFileNameFromUrl: function(url) {
+            try {
+                const urlObj = new URL(url);
+                const pathname = urlObj.pathname;
+                const segments = pathname.split('/');
+                
+                for (let i = segments.length - 1; i >= 0; i--) {
+                    const segment = segments[i];
+                    if (segment && segment.includes('.') && segment.length < 100) {
+                        const decoded = decodeURIComponent(segment);
+                        if (!decoded.includes('/')) {
+                            return decoded;
+                        }
+                    }
+                }
+                
+                const fileName = urlObj.searchParams.get('filename') || 
+                                urlObj.searchParams.get('fname') ||
+                                urlObj.searchParams.get('name') ||
+                                urlObj.searchParams.get('response-content-disposition');
+                
+                if (fileName) {
+                    const match = fileName.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+                    if (match) {
+                        return decodeURIComponent(match[1].replace(/['"]/g, ''));
+                    }
+                    return decodeURIComponent(fileName);
+                }
+                
+                return null;
+            } catch (e) {
+                return null;
+            }
+        },
+        isDownloadUrl: function(url) {
+            if (!url || typeof url !== 'string' || url.length < 10) return false;
+            
+            const downloadKeywords = [
+                'dlink', 'download_url', 'download', 'redirect',
+                '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv',
+                '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2',
+                '.exe', '.apk', '.iso', '.dmg', '.pkg',
+                '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+                '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp',
+                '.mp3', '.flac', '.wav', '.aac', '.ogg',
+                'aliyuncs.com', 'qiniucdn.com', 'bdstatic.com',
+                'baidupcs.com', 'quark.cn', 'pan.baidu.com',
+                'pcs.baidu.com', 'd.pcs.baidu.com'
+            ];
+            
+            const lowerUrl = url.toLowerCase();
+            for (const keyword of downloadKeywords) {
+                if (lowerUrl.includes(keyword.toLowerCase())) {
+                    return true;
+                }
+            }
+            
+            return false;
+        },
+        deepExtractLinksFromJson: function(obj, links, fileName) {
+            if (!obj) return;
+            
+            if (typeof obj === 'string') {
+                if (this.isDownloadUrl(obj) && !links.some(l => l.url === obj)) {
+                    const extractedName = this.extractFileNameFromUrl(obj);
+                    links.push({
+                        name: fileName || extractedName || '未知文件',
+                        url: obj,
+                        referer: window.location.href,
+                        cookies: this.getCookies()
+                    });
+                }
+                return;
+            }
+            
+            if (Array.isArray(obj)) {
+                for (const item of obj) {
+                    this.deepExtractLinksFromJson(item, links, fileName);
+                }
+                return;
+            }
+            
+            if (typeof obj === 'object') {
+                let currentFileName = fileName;
+                
+                if (obj.server_filename || obj.filename || obj.name || obj.file_name) {
+                    currentFileName = obj.server_filename || obj.filename || obj.name || obj.file_name;
+                }
+                
+                for (const key in obj) {
+                    const value = obj[key];
+                    const lowerKey = key.toLowerCase();
+                    
+                    if (lowerKey.includes('dlink') || 
+                        lowerKey.includes('download_url') || 
+                        lowerKey.includes('downloadurl') ||
+                        lowerKey.includes('redirect') ||
+                        lowerKey.includes('url') && lowerKey !== 'referer' && lowerKey !== 'useragent') {
+                        if (typeof value === 'string' && this.isDownloadUrl(value) && !links.some(l => l.url === value)) {
+                            const extractedName = currentFileName || this.extractFileNameFromUrl(value);
+                            links.push({
+                                name: extractedName || '未知文件',
+                                url: value,
+                                referer: window.location.href,
+                                cookies: this.getCookies(),
+                                size: obj.size || 0
+                            });
+                        }
+                    }
+                    
+                    this.deepExtractLinksFromJson(value, links, currentFileName);
+                }
+            }
         }
     };
 
     const IDM_TRIGGER = {
-        triggerWithIdmProtocol: function(url, referer, cookies, fileName) {
-            UTILS.log('尝试使用idm://协议触发下载:', fileName);
+        triggeredUrls: new Set(),
+        
+        triggerWithDirectAccess: function(url, referer, cookies, fileName) {
+            UTILS.log('【IDM触发方式1: 直接访问URL (让IDM扩展自动捕获)');
             
             try {
-                const idmUrl = new URL('idm://');
-                idmUrl.searchParams.set('url', url);
-                if (referer) idmUrl.searchParams.set('referer', referer);
-                if (cookies) idmUrl.searchParams.set('cookies', cookies);
-                if (fileName) idmUrl.searchParams.set('filename', fileName);
-                
                 const iframe = document.createElement('iframe');
                 iframe.style.display = 'none';
-                iframe.src = idmUrl.toString();
+                iframe.style.width = '0';
+                iframe.style.height = '0';
+                iframe.style.border = 'none';
+                iframe.style.position = 'absolute';
+                iframe.style.left = '-9999px';
+                iframe.style.top = '-9999px';
+                
                 document.body.appendChild(iframe);
                 
-                setTimeout(() => {
-                    if (iframe.parentNode) {
-                        iframe.parentNode.removeChild(iframe);
-                    }
-                }, 1000);
+                iframe.onload = function() {
+                    UTILS.log('iframe加载完成');
+                    setTimeout(() => {
+                        if (iframe.parentNode) {
+                            iframe.parentNode.removeChild(iframe);
+                        }
+                    }, 3000);
+                };
                 
-                UTILS.log('idm://协议触发成功');
+                iframe.onerror = function() {
+                    UTILS.log('iframe加载出错');
+                    setTimeout(() => {
+                        if (iframe.parentNode) {
+                            iframe.parentNode.removeChild(iframe);
+                        }
+                    }, 3000);
+                };
+                
+                iframe.src = url;
+                
+                UTILS.log('已创建iframe访问URL:', url.substring(0, 60) + '...');
                 return true;
             } catch (e) {
-                UTILS.error('idm://协议触发失败:', e);
+                UTILS.error('直接访问URL失败:', e);
                 return false;
             }
         },
         
-        triggerWithClick: function(url, referer, cookies, fileName) {
-            UTILS.log('尝试使用模拟点击触发下载:', fileName);
+        triggerWithAnchorTag: function(url, referer, cookies, fileName) {
+            UTILS.log('【IDM触发方式2: 使用a标签模拟点击】');
             
-            const link = document.createElement('a');
-            link.href = url;
-            link.style.display = 'none';
-            
-            if (fileName) {
-                link.download = fileName;
-            }
-            
-            document.body.appendChild(link);
-            
-            setTimeout(() => {
-                link.click();
+            try {
+                const link = document.createElement('a');
+                link.href = url;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.style.display = 'none';
+                
+                document.body.appendChild(link);
+                
+                const event = new MouseEvent('click', {
+                    view: window,
+                    bubbles: true,
+                    cancelable: true
+                });
+                
+                link.dispatchEvent(event);
+                
                 setTimeout(() => {
                     if (link.parentNode) {
                         link.parentNode.removeChild(link);
                     }
-                }, 500);
-            }, 100);
-            
-            UTILS.log('模拟点击触发完成');
-            return true;
+                }, 1000);
+                
+                UTILS.log('a标签点击事件已触发');
+                return true;
+            } catch (e) {
+                UTILS.error('a标签触发失败:', e);
+                return false;
+            }
         },
         
         triggerWithWindowOpen: function(url, referer, cookies, fileName) {
-            UTILS.log('尝试使用window.open触发下载:', fileName);
+            UTILS.log('【IDM触发方式3: 使用window.open】');
             
             try {
-                const win = window.open(url, '_blank');
+                const win = window.open(url, '_blank', 'width=1,height=1,left=-9999,top=-9999,scrollbars=no,menubar=no,toolbar=no,location=no,status=no');
+                
                 if (win) {
                     setTimeout(() => {
-                        win.close();
-                    }, 500);
+                        try {
+                            win.close();
+                        } catch (e) {
+                                UTILS.log('关闭窗口失败(可能被浏览器阻止)');
+                            }
+                        }, 2000);
+                    UTILS.log('window.open已执行');
+                    return true;
+                } else {
+                    UTILS.log('window.open被浏览器阻止');
+                    return false;
                 }
-                
-                UTILS.log('window.open触发完成');
-                return true;
             } catch (e) {
                 UTILS.error('window.open触发失败:', e);
                 return false;
             }
         },
         
-        triggerWithXmlHttpRequest: function(url, referer, cookies, fileName) {
-            UTILS.log('尝试使用XMLHttpRequest触发下载:', fileName);
+        triggerWithFetch: function(url, referer, cookies, fileName) {
+            UTILS.log('【IDM触发方式4: 使用fetch请求(让IDM捕获请求)】');
             
             return new Promise((resolve) => {
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url: url,
-                    headers: {
-                        'Referer': referer || window.location.href,
-                        'Cookie': cookies,
-                        'User-Agent': CONFIG.userAgents.default
-                    },
-                    onload: function(response) {
-                        UTILS.log('XMLHttpRequest请求完成, status:', response.status);
+                try {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 5000);
+                    
+                    fetch(url, {
+                        method: 'GET',
+                        mode: 'no-cors',
+                        credentials: 'include',
+                        signal: controller.signal
+                    }).then(() => {
+                        clearTimeout(timeoutId);
+                        UTILS.log('fetch请求完成');
                         resolve(true);
-                    },
-                    onerror: function(error) {
-                        UTILS.error('XMLHttpRequest请求失败:', error);
-                        resolve(false);
-                    }
-                });
+                    }).catch((error) => {
+                        clearTimeout(timeoutId);
+                        if (error.name === 'AbortError') {
+                            UTILS.log('fetch请求已中止(预期行为)');
+                        } else {
+                            UTILS.log('fetch请求出错(可能已被IDM捕获):', error.message);
+                        }
+                        resolve(true);
+                    });
+                } catch (e) {
+                    UTILS.error('fetch触发失败:', e);
+                    resolve(false);
+                }
             });
         },
         
-        triggerWithDownloadAttribute: function(url, referer, cookies, fileName) {
-            UTILS.log('尝试使用download属性触发下载:', fileName);
+        copyToClipboard: function(url, fileName) {
+            UTILS.log('【备用方案: 复制链接到剪贴板】');
             
             try {
-                const blob = new Blob([''], { type: 'application/octet-stream' });
-                const blobUrl = URL.createObjectURL(blob);
-                
-                const link = document.createElement('a');
-                link.href = url;
-                link.download = fileName || 'download';
-                link.style.display = 'none';
-                document.body.appendChild(link);
-                
-                link.click();
-                
-                setTimeout(() => {
-                    if (link.parentNode) {
-                        link.parentNode.removeChild(link);
-                    }
-                    URL.revokeObjectURL(blobUrl);
-                }, 500);
-                
-                UTILS.log('download属性触发完成');
+                GM_setClipboard(url);
+                GM_notification({
+                    title: '网盘直链IDM助手',
+                    text: `下载链接已复制到剪贴板:\n${fileName || '未知文件'}\n\n请在IDM中点击"添加URL"粘贴链接`,
+                    timeout: 10000
+                });
+                UTILS.log('链接已复制到剪贴板');
                 return true;
             } catch (e) {
-                UTILS.error('download属性触发失败:', e);
+                UTILS.error('复制到剪贴板失败:', e);
                 return false;
             }
         },
         
-        triggerDownload: async function(url, referer, cookies, fileName, userAgent) {
-            UTILS.log('开始触发IDM下载:', {
-                url: url.substring(0, 50) + '...',
-                referer: referer,
-                fileName: fileName,
-                userAgent: userAgent
+        showDownloadPanel: function(links) {
+            UTILS.log('显示下载面板');
+            
+            const existingPanel = document.getElementById('idm-download-panel');
+            if (existingPanel) {
+                existingPanel.remove();
+            }
+            
+            const panel = document.createElement('div');
+            panel.id = 'idm-download-panel';
+            panel.style.cssText = `
+                position: fixed;
+                top: 20px;
+                right: 20px;
+                width: 400px;
+                max-height: 80vh;
+                background: #fff;
+                border-radius: 8px;
+                box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+                z-index: 2147483647;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                overflow: hidden;
+            `;
+            
+            let linksHtml = '';
+            links.forEach((link, index) => {
+                const displayName = link.name || '未知文件';
+                const displaySize = link.size ? UTILS.formatFileSize(link.size) : '';
+                const shortUrl = link.url.substring(0, 50) + '...';
+                
+                linksHtml += `
+                    <div class="idm-link-item" style="padding: 12px; border-bottom: 1px solid #eee; cursor: pointer;" data-index="${index}">
+                        <div style="font-weight: 500; color: #333; margin-bottom: 4px; word-break: break-all;">${displayName}</div>
+                        <div style="font-size: 12px; color: #666; margin-bottom: 4px;">${displaySize}</div>
+                        <div style="font-size: 11px; color: #999; word-break: break-all;">${shortUrl}</div>
+                        <div style="margin-top: 8px;">
+                            <button class="idm-btn-trigger" style="background: #4CAF50; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 12px; margin-right: 8px;">触发IDM下载</button>
+                            <button class="idm-btn-copy" style="background: #2196F3; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 12px;">复制链接</button>
+                            <button class="idm-btn-open" style="background: #FF9800; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 12px;">新窗口打开</button>
+                        </div>
+                    </div>
+                `;
             });
             
-            GM_notification({
-                title: '网盘直链IDM助手',
-                text: `正在准备下载: ${fileName || '未知文件'}`,
-                timeout: 3000
+            panel.innerHTML = `
+                <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 16px; color: white;">
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <h3 style="margin: 0; font-size: 16px;">网盘直链IDM助手</h3>
+                        <button id="idm-panel-close" style="background: none; border: none; color: white; font-size: 20px; cursor: pointer; padding: 0 8px;">×</button>
+                    </div>
+                    <p style="margin: 8px 0 0; font-size: 12px; opacity: 0.9;">检测到 ${links.length} 个下载链接</p>
+                </div>
+                <div style="overflow-y: auto; max-height: calc(80vh - 100px);">
+                    ${linksHtml}
+                </div>
+                <div style="padding: 12px; background: #f5f5f5; border-top: 1px solid #eee;">
+                    <p style="margin: 0; font-size: 11px; color: #666; text-align: center;">
+                        💡 提示: 如果IDM没有自动弹出，请点击"触发IDM下载"或手动复制链接
+                    </p>
+                </div>
+            `;
+            
+            document.body.appendChild(panel);
+            
+            document.getElementById('idm-panel-close').onclick = function() {
+                panel.remove();
+            };
+            
+            panel.querySelectorAll('.idm-btn-trigger').forEach((btn, index) => {
+                btn.onclick = async function(e) {
+                    e.stopPropagation();
+                    const link = links[index];
+                    await IDM_TRIGGER.triggerDownload(link.url, link.referer, link.cookies, link.name, true);
+                };
             });
+            
+            panel.querySelectorAll('.idm-btn-copy').forEach((btn, index) => {
+                btn.onclick = function(e) {
+                    e.stopPropagation();
+                    const link = links[index];
+                    GM_setClipboard(link.url);
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: `链接已复制:\n${link.name}`,
+                        timeout: 3000
+                    });
+                };
+            });
+            
+            panel.querySelectorAll('.idm-btn-open').forEach((btn, index) => {
+                btn.onclick = function(e) {
+                    e.stopPropagation();
+                    const link = links[index];
+                    window.open(link.url, '_blank');
+                };
+            });
+            
+            UTILS.log('下载面板已显示');
+        },
+        
+        async triggerDownload(url, referer, cookies, fileName, forceTrigger = false) {
+            if (!url) {
+                UTILS.error('下载链接为空');
+                return false;
+            }
+            
+            if (!forceTrigger && this.triggeredUrls.has(url)) {
+                UTILS.log('该链接已触发过，跳过:', fileName);
+                return false;
+            }
+            
+            this.triggeredUrls.add(url);
+            
+            UTILS.log('========================================');
+            UTILS.log('开始触发IDM下载:');
+            UTILS.log('文件名:', fileName || '未知');
+            UTILS.log('URL:', url.substring(0, 80) + '...');
+            UTILS.log('========================================');
+            
+            try {
+                GM_notification({
+                    title: '网盘直链IDM助手',
+                    text: `检测到下载链接:\n${fileName || '未知文件'}\n\n正在尝试触发IDM下载...`,
+                    timeout: 5000
+                });
+            } catch (e) {
+                UTILS.log('通知发送失败');
+            }
             
             await UTILS.sleep(CONFIG.idmDelay);
             
             const methods = [
-                { name: 'idm://协议', method: () => this.triggerWithIdmProtocol(url, referer, cookies, fileName) },
-                { name: 'download属性', method: () => this.triggerWithDownloadAttribute(url, referer, cookies, fileName) },
-                { name: '模拟点击', method: () => this.triggerWithClick(url, referer, cookies, fileName) },
-                { name: 'window.open', method: () => this.triggerWithWindowOpen(url, referer, cookies, fileName) }
+                { name: '直接访问URL', method: () => this.triggerWithDirectAccess(url, referer, cookies, fileName) },
+                { name: 'a标签点击', method: () => this.triggerWithAnchorTag(url, referer, cookies, fileName) },
+                { name: 'window.open', method: () => this.triggerWithWindowOpen(url, referer, cookies, fileName) },
+                { name: 'fetch请求', method: () => this.triggerWithFetch(url, referer, cookies, fileName) }
             ];
+            
+            let success = false;
             
             for (let i = 0; i < methods.length; i++) {
                 const { name, method } = methods[i];
                 try {
-                    UTILS.log(`尝试使用 ${name} 方法触发下载...`);
+                    UTILS.log(`\n尝试方法 ${i + 1}: ${name}`);
                     const result = await method();
                     if (result) {
-                        UTILS.log(`${name} 方法触发成功`);
-                        GM_notification({
-                            title: '网盘直链IDM助手',
-                            text: `下载任务已触发: ${fileName || '未知文件'}\n请检查IDM是否弹出下载窗口`,
-                            timeout: 5000
-                        });
-                        return true;
+                        UTILS.log(`✓ ${name} 执行成功`);
+                        success = true;
+                    } else {
+                        UTILS.log(`✗ ${name} 执行失败，尝试下一个方法`);
                     }
                 } catch (e) {
-                    UTILS.error(`${name} 方法触发失败:`, e);
+                    UTILS.error(`${name} 触发异常:`, e);
                 }
+                
+                await UTILS.sleep(300);
             }
             
-            UTILS.error('所有触发方法都失败了');
-            GM_notification({
-                title: '网盘直链IDM助手',
-                text: `下载触发失败: ${fileName || '未知文件'}\n请手动复制链接到IDM`,
-                timeout: 5000
-            });
+            if (success) {
+                UTILS.log('\n========================================');
+                UTILS.log('所有触发方法已执行完毕');
+                UTILS.log('请检查IDM是否弹出下载对话框');
+                UTILS.log('========================================');
+                
+                try {
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: `下载任务已触发:\n${fileName || '未知文件'}\n\n✓ 请检查IDM是否弹出下载窗口\n✓ 如果没有弹出，请点击面板中的按钮手动触发`,
+                        timeout: 8000
+                    });
+                } catch (e) {
+                    UTILS.log('通知发送失败');
+                }
+            } else {
+                UTILS.error('\n所有触发方法都执行失败');
+                
+                try {
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: `自动触发失败:\n${fileName || '未知文件'}\n\n正在复制链接到剪贴板...`,
+                        timeout: 5000
+                    });
+                } catch (e) {
+                    UTILS.log('通知发送失败');
+                }
+                
+                this.copyToClipboard(url, fileName);
+            }
             
-            return false;
+            return success;
+        },
+        
+        async triggerMultipleDownloads(links) {
+            if (!links || links.length === 0) {
+                UTILS.log('没有下载链接列表为空');
+                return;
+            }
+            
+            UTILS.log(`准备触发 ${links.length} 个下载任务`);
+            
+            this.showDownloadPanel(links);
+            
+            if (CONFIG.autoTrigger) {
+                for (let i = 0; i < links.length; i++) {
+                    const link = links[i];
+                    await UTILS.sleep(i * 2000);
+                    await this.triggerDownload(link.url, link.referer, link.cookies, link.name, false);
+                }
+            }
         }
     };
 
     const BAIDU_NETDISK = {
         name: '百度网盘',
-        domain: 'pan.baidu.com',
+        interceptedUrls: new Set(),
         
         isSupported: function() {
             return window.location.hostname.includes('pan.baidu.com');
         },
         
-        getFileInfo: function() {
-            try {
-                const pathname = window.location.pathname;
-                const url = window.location.href;
-                
-                if (pathname.includes('/s/') || pathname.includes('/share/')) {
-                    return this.getShareFileInfo();
-                }
-                
-                if (pathname.includes('/disk/main')) {
-                    return this.getMainFileInfo();
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取百度网盘文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getShareFileInfo: function() {
-            try {
-                const surl = UTILS.getQueryParam('surl') || window.location.pathname.split('/s/')[1]?.split('?')[0];
-                const pwd = UTILS.getQueryParam('pwd') || '';
-                
-                if (!surl) return null;
-                
-                return {
-                    type: 'share',
-                    surl: surl,
-                    pwd: pwd,
-                    url: window.location.href
-                };
-            } catch (e) {
-                UTILS.error('获取百度网盘分享文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getMainFileInfo: function() {
-            try {
-                const selectedFiles = this.getSelectedFiles();
-                if (selectedFiles && selectedFiles.length > 0) {
-                    return {
-                        type: 'main',
-                        files: selectedFiles,
-                        url: window.location.href
-                    };
-                }
-                return null;
-            } catch (e) {
-                UTILS.error('获取百度网盘主界面文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getSelectedFiles: function() {
-            try {
-                const files = [];
-                
-                const selectedElements = document.querySelectorAll('.wp-s-pan-table__row--checked, .list-item.selected, [class*="selected"]');
-                
-                selectedElements.forEach(el => {
-                    const fileInfo = this.parseFileElement(el);
-                    if (fileInfo) {
-                        files.push(fileInfo);
-                    }
-                });
-                
-                if (unsafeWindow.require) {
-                    try {
-                        const fileSystem = unsafeWindow.require('system-core:context/context.js').instanceForSystem;
-                        if (fileSystem && fileSystem.getSelected) {
-                            const selected = fileSystem.getSelected();
-                            if (selected && selected.length > 0) {
-                                return selected.map(f => ({
-                                    name: f.filename || f.server_filename || f.name,
-                                    size: f.size || 0,
-                                    fsid: f.fs_id || f.id,
-                                    path: f.path,
-                                    isDir: f.isdir === 1
-                                }));
-                            }
-                        }
-                    } catch (e) {
-                        UTILS.log('无法通过window.require获取选中文件:', e);
-                    }
-                }
-                
-                return files.length > 0 ? files : null;
-            } catch (e) {
-                UTILS.error('获取百度网盘选中文件失败:', e);
-                return null;
-            }
-        },
-        
-        parseFileElement: function(el) {
-            try {
-                const nameEl = el.querySelector('.file-name, [class*="name"], .wp-s-pan-table__cell-name');
-                const sizeEl = el.querySelector('.file-size, [class*="size"], .wp-s-pan-table__cell-size');
-                
-                const name = nameEl ? nameEl.textContent.trim() : '';
-                const size = sizeEl ? sizeEl.textContent.trim() : '';
-                
-                if (name) {
-                    return {
-                        name: name,
-                        sizeText: size,
-                        element: el
-                    };
-                }
-                return null;
-            } catch (e) {
-                return null;
-            }
-        },
-        
-        async getDownloadLink(fileInfo) {
-            UTILS.log('开始获取百度网盘下载链接:', fileInfo);
-            
-            try {
-                if (fileInfo.type === 'share') {
-                    return await this.getShareDownloadLink(fileInfo);
-                } else if (fileInfo.type === 'main') {
-                    return await this.getMainDownloadLink(fileInfo);
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取百度网盘下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        async getShareDownloadLink(fileInfo) {
-            UTILS.log('获取百度网盘分享链接:', fileInfo.surl);
-            
-            try {
-                const shareInfo = await this.getShareInfo(fileInfo.surl, fileInfo.pwd);
-                if (!shareInfo) {
-                    return null;
-                }
-                
-                const downloadLinks = [];
-                
-                if (shareInfo.file_list && shareInfo.file_list.length > 0) {
-                    for (const file of shareInfo.file_list) {
-                        if (!file.isdir) {
-                            const link = await this.getFileDownloadLink(
-                                file.fs_id, 
-                                shareInfo.shareid, 
-                                shareInfo.uk,
-                                file.server_filename
-                            );
-                            
-                            if (link) {
-                                downloadLinks.push({
-                                    name: file.server_filename,
-                                    size: file.size,
-                                    url: link,
-                                    referer: window.location.href,
-                                    cookies: UTILS.getCookies(),
-                                    userAgent: CONFIG.userAgents.baidu
-                                });
-                            }
-                        }
-                    }
-                }
-                
-                return downloadLinks;
-            } catch (e) {
-                UTILS.error('获取百度网盘分享下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        async getShareInfo(surl, pwd) {
-            return new Promise((resolve) => {
-                const url = `https://pan.baidu.com/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1&surl=${surl}&pwd=${pwd}&root=1`;
-                
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url: url,
-                    headers: {
-                        'Referer': window.location.href,
-                        'User-Agent': CONFIG.userAgents.baidu
-                    },
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (data.errno === 0) {
-                                resolve({
-                                    shareid: data.shareid,
-                                    uk: data.uk,
-                                    file_list: data.list || data.file_list
-                                });
-                            } else {
-                                UTILS.error('获取分享信息失败, errno:', data.errno);
-                                resolve(null);
-                            }
-                        } catch (e) {
-                            UTILS.error('解析分享信息失败:', e);
-                            resolve(null);
-                        }
-                    },
-                    onerror: function(error) {
-                        UTILS.error('请求分享信息失败:', error);
-                        resolve(null);
-                    }
-                });
-            });
-        },
-        
-        async getFileDownloadLink(fsId, shareId, uk, fileName) {
-            return new Promise((resolve) => {
-                const signUrl = `https://pan.baidu.com/api/sharedownload?sign=&timestamp=&channel=chunlei&web=1&app_id=250528&clienttype=12`;
-                
-                GM_xmlhttpRequest({
-                    method: 'POST',
-                    url: signUrl,
-                    headers: {
-                        'Referer': window.location.href,
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                        'User-Agent': CONFIG.userAgents.baidu
-                    },
-                    data: `encrypt=0&product=share&uk=${uk}&primaryid=${shareId}&fid_list=%5B${fsId}%5D`,
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (data.errno === 0 && data.list && data.list.length > 0) {
-                                resolve(data.list[0].dlink);
-                            } else {
-                                UTILS.error('获取下载链接失败, errno:', data.errno);
-                                resolve(null);
-                            }
-                        } catch (e) {
-                            UTILS.error('解析下载链接失败:', e);
-                            resolve(null);
-                        }
-                    },
-                    onerror: function(error) {
-                        UTILS.error('请求下载链接失败:', error);
-                        resolve(null);
-                    }
-                });
-            });
-        },
-        
-        async getMainDownloadLink(fileInfo) {
-            UTILS.log('获取百度网盘主界面下载链接:', fileInfo.files);
-            
-            const downloadLinks = [];
-            
-            if (fileInfo.files && fileInfo.files.length > 0) {
-                for (const file of fileInfo.files) {
-                    if (!file.isDir) {
-                        const link = await this.getMainFileDownloadLink(file);
-                        
-                        if (link) {
-                            downloadLinks.push({
-                                name: file.name,
-                                size: file.size,
-                                url: link,
-                                referer: window.location.href,
-                                cookies: UTILS.getCookies(),
-                                userAgent: CONFIG.userAgents.baidu
-                            });
-                        }
-                    }
-                }
-            }
-            
-            return downloadLinks;
-        },
-        
-        async getMainFileDownloadLink(file) {
-            return new Promise((resolve) => {
-                const fsId = file.fsid || file.id;
-                const target = encodeURIComponent(file.path);
-                
-                const url = `https://pan.baidu.com/api/filemetas?target=${target}&dlink=1&channel=chunlei&web=1&app_id=250528&clienttype=0`;
-                
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url: url,
-                    headers: {
-                        'Referer': window.location.href,
-                        'User-Agent': CONFIG.userAgents.baidu
-                    },
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (data.errno === 0 && data.info && data.info.length > 0) {
-                                resolve(data.info[0].dlink);
-                            } else {
-                                UTILS.error('获取主界面文件下载链接失败, errno:', data.errno);
-                                resolve(null);
-                            }
-                        } catch (e) {
-                            UTILS.error('解析主界面文件下载链接失败:', e);
-                            resolve(null);
-                        }
-                    },
-                    onerror: function(error) {
-                        UTILS.error('请求主界面文件下载链接失败:', error);
-                        resolve(null);
-                    }
-                });
-            });
-        },
-        
-        addUI: function() {
-            const self = this;
-            
-            const observer = new MutationObserver(function(mutations) {
-                self.updateUI();
-            });
-            
-            observer.observe(document.body, {
-                childList: true,
-                subtree: true
-            });
-            
-            this.updateUI();
-        },
-        
-        updateUI: function() {
-            if (document.getElementById('idm-helper-baidu')) return;
-            
-            const downloadBtn = document.querySelector('.g-button-download, .wp-s-pan-btn--download, [class*="download"]');
-            
-            if (downloadBtn) {
-                const parent = downloadBtn.parentNode;
-                
-                const idmBtn = document.createElement('button');
-                idmBtn.id = 'idm-helper-baidu';
-                idmBtn.className = downloadBtn.className + ' idm-helper-btn';
-                idmBtn.innerHTML = 'IDM下载';
-                idmBtn.style.marginLeft = '8px';
-                idmBtn.style.backgroundColor = '#4CAF50';
-                idmBtn.style.border = 'none';
-                idmBtn.style.color = 'white';
-                idmBtn.style.padding = '8px 16px';
-                idmBtn.style.textAlign = 'center';
-                idmBtn.style.textDecoration = 'none';
-                idmBtn.style.display = 'inline-block';
-                idmBtn.style.fontSize = '14px';
-                idmBtn.style.cursor = 'pointer';
-                idmBtn.style.borderRadius = '4px';
-                
-                idmBtn.onclick = async function() {
-                    const fileInfo = BAIDU_NETDISK.getFileInfo();
-                    if (fileInfo) {
-                        const links = await BAIDU_NETDISK.getDownloadLink(fileInfo);
-                        if (links && links.length > 0) {
-                            for (const link of links) {
-                                await IDM_TRIGGER.triggerDownload(
-                                    link.url,
-                                    link.referer,
-                                    link.cookies,
-                                    link.name,
-                                    link.userAgent
-                                );
-                            }
-                        } else {
-                            UTILS.error('未能获取到下载链接');
-                            GM_notification({
-                                title: '网盘直链IDM助手',
-                                text: '未能获取到下载链接，请检查是否已登录或文件是否可下载',
-                                timeout: 5000
-                            });
-                        }
-                    } else {
-                        GM_notification({
-                            title: '网盘直链IDM助手',
-                            text: '请先选择要下载的文件',
-                            timeout: 3000
-                        });
-                    }
-                };
-                
-                parent.appendChild(idmBtn);
-                UTILS.log('已添加IDM下载按钮到百度网盘界面');
-            }
-        }
-    };
-
-    const QUARK_NETDISK = {
-        name: '夸克网盘',
-        domain: 'pan.quark.cn',
-        
-        isSupported: function() {
-            return window.location.hostname.includes('pan.quark.cn') || 
-                   window.location.hostname.includes('drive.quark.cn');
-        },
-        
-        getFileInfo: function() {
-            try {
-                const pathname = window.location.pathname;
-                
-                if (pathname.includes('/s/') || pathname.includes('/share/')) {
-                    return this.getShareFileInfo();
-                }
-                
-                if (pathname.includes('/disk') || pathname.includes('/drive')) {
-                    return this.getMainFileInfo();
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取夸克网盘文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getShareFileInfo: function() {
-            try {
-                const shareId = window.location.pathname.split('/s/')[1]?.split('/')[0] || 
-                                window.location.pathname.split('/share/')[1]?.split('/')[0];
-                const pwd = UTILS.getQueryParam('pwd') || '';
-                
-                if (!shareId) return null;
-                
-                return {
-                    type: 'share',
-                    shareId: shareId,
-                    pwd: pwd,
-                    url: window.location.href
-                };
-            } catch (e) {
-                UTILS.error('获取夸克网盘分享文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getMainFileInfo: function() {
-            try {
-                const selectedFiles = this.getSelectedFiles();
-                if (selectedFiles && selectedFiles.length > 0) {
-                    return {
-                        type: 'main',
-                        files: selectedFiles,
-                        url: window.location.href
-                    };
-                }
-                return null;
-            } catch (e) {
-                UTILS.error('获取夸克网盘主界面文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        getSelectedFiles: function() {
-            try {
-                const files = [];
-                
-                const selectedElements = document.querySelectorAll('.file-item.selected, .list-item.active, [class*="selected"], [class*="active"]');
-                
-                selectedElements.forEach(el => {
-                    const fileInfo = this.parseFileElement(el);
-                    if (fileInfo) {
-                        files.push(fileInfo);
-                    }
-                });
-                
-                return files.length > 0 ? files : null;
-            } catch (e) {
-                UTILS.error('获取夸克网盘选中文件失败:', e);
-                return null;
-            }
-        },
-        
-        parseFileElement: function(el) {
-            try {
-                const nameEl = el.querySelector('.file-name, [class*="name"]');
-                const sizeEl = el.querySelector('.file-size, [class*="size"]');
-                
-                const name = nameEl ? nameEl.textContent.trim() : '';
-                const size = sizeEl ? sizeEl.textContent.trim() : '';
-                
-                if (name) {
-                    return {
-                        name: name,
-                        sizeText: size,
-                        element: el
-                    };
-                }
-                return null;
-            } catch (e) {
-                return null;
-            }
-        },
-        
-        async getDownloadLink(fileInfo) {
-            UTILS.log('开始获取夸克网盘下载链接:', fileInfo);
-            
-            try {
-                if (fileInfo.type === 'share') {
-                    return await this.getShareDownloadLink(fileInfo);
-                } else if (fileInfo.type === 'main') {
-                    return await this.getMainDownloadLink(fileInfo);
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取夸克网盘下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        async getShareDownloadLink(fileInfo) {
-            UTILS.log('获取夸克网盘分享链接:', fileInfo.shareId);
-            
-            try {
-                const downloadLinks = await this.extractLinksFromPage();
-                if (downloadLinks && downloadLinks.length > 0) {
-                    return downloadLinks;
-                }
-                
-                return await this.getShareDownloadLinkViaApi(fileInfo);
-            } catch (e) {
-                UTILS.error('获取夸克网盘分享下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        async extractLinksFromPage() {
-            UTILS.log('尝试从页面提取下载链接...');
-            
-            try {
-                const downloadLinks = [];
-                
-                const downloadButtons = document.querySelectorAll('a[href*="download"], button[class*="download"], [class*="download"]');
-                
-                for (const btn of downloadButtons) {
-                    if (btn.href && btn.href.includes('http')) {
-                        const fileName = this.getFileNameFromElement(btn);
-                        
-                        downloadLinks.push({
-                            name: fileName || '夸克网盘下载',
-                            size: 0,
-                            url: btn.href,
-                            referer: window.location.href,
-                            cookies: UTILS.getCookies(),
-                            userAgent: CONFIG.userAgents.quark
-                        });
-                    }
-                }
-                
-                if (downloadLinks.length > 0) {
-                    UTILS.log('从页面提取到', downloadLinks.length, '个下载链接');
-                    return downloadLinks;
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('从页面提取下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        getFileNameFromElement(el) {
-            try {
-                const parent = el.closest('.file-item, .list-item, .item');
-                if (parent) {
-                    const nameEl = parent.querySelector('.file-name, [class*="name"]');
-                    if (nameEl) {
-                        return nameEl.textContent.trim();
-                    }
-                }
-                
-                const text = el.textContent.trim();
-                if (text && !text.includes('下载') && text.length < 100) {
-                    return text;
-                }
-                
-                return null;
-            } catch (e) {
-                return null;
-            }
-        },
-        
-        async getShareDownloadLinkViaApi(fileInfo) {
-            return new Promise((resolve) => {
-                const shareId = fileInfo.shareId;
-                const pwd = fileInfo.pwd || '';
-                
-                const url = `https://drive-pc.quark.cn/1/clouddrive/share/pwd/verify?pr=ucpro&fr=pc`;
-                
-                GM_xmlhttpRequest({
-                    method: 'POST',
-                    url: url,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Referer': window.location.href,
-                        'User-Agent': CONFIG.userAgents.quark
-                    },
-                    data: JSON.stringify({
-                        share_id: shareId,
-                        passcode: pwd
-                    }),
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (data.code === 0 && data.data) {
-                                UTILS.log('夸克网盘分享验证成功');
-                                resolve([{
-                                    name: '夸克网盘文件',
-                                    size: 0,
-                                    url: null,
-                                    referer: window.location.href,
-                                    cookies: UTILS.getCookies(),
-                                    userAgent: CONFIG.userAgents.quark,
-                                    note: '夸克网盘需要手动点击下载按钮获取链接'
-                                }]);
-                            } else {
-                                UTILS.error('夸克网盘分享验证失败:', data.message);
-                                resolve(null);
-                            }
-                        } catch (e) {
-                            UTILS.error('解析夸克网盘分享验证响应失败:', e);
-                            resolve(null);
-                        }
-                    },
-                    onerror: function(error) {
-                        UTILS.error('请求夸克网盘分享验证失败:', error);
-                        resolve(null);
-                    }
-                });
-            });
-        },
-        
-        async getMainDownloadLink(fileInfo) {
-            UTILS.log('获取夸克网盘主界面下载链接:', fileInfo.files);
-            
-            return await this.extractLinksFromPage();
-        },
-        
-        addUI: function() {
-            const self = this;
-            
-            const observer = new MutationObserver(function(mutations) {
-                self.updateUI();
-            });
-            
-            observer.observe(document.body, {
-                childList: true,
-                subtree: true
-            });
-            
-            this.updateUI();
+        init: function() {
+            UTILS.log('百度网盘模块初始化');
             this.interceptNetworkRequests();
-        },
-        
-        updateUI: function() {
-            if (document.getElementById('idm-helper-quark')) return;
-            
-            const downloadBtn = document.querySelector('button[class*="download"], a[class*="download"], .btn-download');
-            
-            if (downloadBtn) {
-                const parent = downloadBtn.parentNode;
-                
-                const idmBtn = document.createElement('button');
-                idmBtn.id = 'idm-helper-quark';
-                idmBtn.className = downloadBtn.className;
-                idmBtn.innerHTML = 'IDM下载';
-                idmBtn.style.marginLeft = '8px';
-                idmBtn.style.backgroundColor = '#4CAF50';
-                idmBtn.style.border = 'none';
-                idmBtn.style.color = 'white';
-                idmBtn.style.padding = '8px 16px';
-                idmBtn.style.textAlign = 'center';
-                idmBtn.style.textDecoration = 'none';
-                idmBtn.style.display = 'inline-block';
-                idmBtn.style.fontSize = '14px';
-                idmBtn.style.cursor = 'pointer';
-                idmBtn.style.borderRadius = '4px';
-                
-                idmBtn.onclick = async function() {
-                    const fileInfo = QUARK_NETDISK.getFileInfo();
-                    if (fileInfo) {
-                        const links = await QUARK_NETDISK.getDownloadLink(fileInfo);
-                        if (links && links.length > 0) {
-                            for (const link of links) {
-                                if (link.url) {
-                                    await IDM_TRIGGER.triggerDownload(
-                                        link.url,
-                                        link.referer,
-                                        link.cookies,
-                                        link.name,
-                                        link.userAgent
-                                    );
-                                } else {
-                                    GM_notification({
-                                        title: '网盘直链IDM助手',
-                                        text: '夸克网盘需要先点击"下载"按钮，然后脚本会自动捕获下载链接并触发IDM',
-                                        timeout: 5000
-                                    });
-                                }
-                            }
-                        } else {
-                            UTILS.error('未能获取到下载链接');
-                            GM_notification({
-                                title: '网盘直链IDM助手',
-                                text: '未能获取到下载链接，请先点击下载按钮',
-                                timeout: 5000
-                            });
-                        }
-                    } else {
-                        GM_notification({
-                            title: '网盘直链IDM助手',
-                            text: '请先选择要下载的文件',
-                            timeout: 3000
-                        });
-                    }
-                };
-                
-                parent.appendChild(idmBtn);
-                UTILS.log('已添加IDM下载按钮到夸克网盘界面');
-            }
+            this.addUI();
+            this.monitorDownloadButtons();
         },
         
         interceptNetworkRequests: function() {
-            UTILS.log('开始拦截夸克网盘网络请求...');
+            UTILS.log('开始拦截百度网盘网络请求...');
+            
+            const self = this;
             
             const originalXHROpen = unsafeWindow.XMLHttpRequest.prototype.open;
             const originalXHRSend = unsafeWindow.XMLHttpRequest.prototype.send;
@@ -997,23 +596,22 @@
             };
             
             unsafeWindow.XMLHttpRequest.prototype.send = function(data) {
-                const self = this;
+                const selfXHR = this;
                 const url = this._url;
                 
-                if (url && (url.includes('download') || url.includes('file') || url.includes('link'))) {
-                    UTILS.log('拦截到XMLHttpRequest请求:', url.substring(0, 80));
+                if (url && self.isBaiduApiUrl(url)) {
+                    UTILS.info('拦截到百度API请求 (XMLHttpRequest):', url.substring(0, 100));
                     
-                    this.addEventListener('load', function() {
-                        try {
-                            const response = this.responseText;
-                            if (response) {
-                                const links = QUARK_NETDISK.extractLinksFromResponse(response);
-                                if (links && links.length > 0) {
-                                    QUARK_NETDISK.processInterceptedLinks(links);
+                    this.addEventListener('readystatechange', function() {
+                        if (this.readyState === 4) {
+                            try {
+                                const response = this.responseText;
+                                if (response) {
+                                    self.processBaiduResponse(response, url);
                                 }
+                            } catch (e) {
+                                UTILS.log('解析XMLHttpRequest响应失败:', e);
                             }
-                        } catch (e) {
-                            UTILS.log('解析XMLHttpRequest响应失败:', e);
                         }
                     });
                 }
@@ -1024,20 +622,19 @@
             unsafeWindow.fetch = async function(url, options) {
                 const urlStr = typeof url === 'string' ? url : url.url;
                 
-                if (urlStr && (urlStr.includes('download') || urlStr.includes('file') || urlStr.includes('link'))) {
-                    UTILS.log('拦截到fetch请求:', urlStr.substring(0, 80));
+                if (urlStr && self.isBaiduApiUrl(urlStr)) {
+                    UTILS.info('拦截到百度API请求 (fetch):', urlStr.substring(0, 100));
                 }
                 
                 const response = await originalFetch.apply(this, arguments);
                 
-                if (urlStr && (urlStr.includes('download') || urlStr.includes('file') || urlStr.includes('link'))) {
+                if (urlStr && self.isBaiduApiUrl(urlStr)) {
                     try {
                         const clonedResponse = response.clone();
                         const text = await clonedResponse.text();
                         
-                        const links = QUARK_NETDISK.extractLinksFromResponse(text);
-                        if (links && links.length > 0) {
-                            QUARK_NETDISK.processInterceptedLinks(links);
+                        if (text) {
+                            self.processBaiduResponse(text, urlStr);
                         }
                     } catch (e) {
                         UTILS.log('解析fetch响应失败:', e);
@@ -1047,67 +644,25 @@
                 return response;
             };
             
-            UTILS.log('网络请求拦截已启用');
+            UTILS.log('百度网盘网络请求拦截已启用');
         },
         
-        extractLinksFromResponse(responseText) {
-            try {
-                const links = [];
-                
-                const urlRegex = /(https?:\/\/[^"'\s<>]+)/g;
-                let match;
-                
-                while ((match = urlRegex.exec(responseText)) !== null) {
-                    const url = match[0];
-                    
-                    if (this.isDownloadUrl(url)) {
-                        if (!links.some(l => l.url === url)) {
-                            const fileName = this.extractFileNameFromUrl(url);
-                            
-                            links.push({
-                                name: fileName || '夸克网盘下载',
-                                size: 0,
-                                url: url,
-                                referer: window.location.href,
-                                cookies: UTILS.getCookies(),
-                                userAgent: CONFIG.userAgents.quark
-                            });
-                        }
-                    }
-                }
-                
-                try {
-                    const json = JSON.parse(responseText);
-                    this.extractLinksFromJson(json, links);
-                } catch (e) {
-                    
-                }
-                
-                return links.length > 0 ? links : null;
-            } catch (e) {
-                UTILS.error('从响应中提取链接失败:', e);
-                return null;
-            }
-        },
-        
-        isDownloadUrl(url) {
-            if (!url || url.length < 10) return false;
+        isBaiduApiUrl: function(url) {
+            if (!url) return false;
             
-            const downloadKeywords = [
-                'download', 'file', 'link', 'get', 'api',
-                '.mp4', '.mkv', '.avi', '.mov', '.wmv',
-                '.zip', '.rar', '.7z', '.tar', '.gz',
-                '.exe', '.apk', '.iso', '.dmg',
-                '.pdf', '.doc', '.docx', '.xls', '.xlsx',
-                '.jpg', '.jpeg', '.png', '.gif', '.bmp',
-                '.mp3', '.flac', '.wav', '.aac',
-                'pan.quark.cn', 'drive.quark.cn',
-                'quark.cn', 'aliyuncs.com', 'qiniucdn.com'
+            const apiKeywords = [
+                '/api/sharedownload',
+                '/api/download',
+                '/api/filemetas',
+                '/api/download',
+                '/share/wxlist',
+                '/share/verify',
+                'dlink',
+                'download_url'
             ];
             
-            const lowerUrl = url.toLowerCase();
-            for (const keyword of downloadKeywords) {
-                if (lowerUrl.includes(keyword.toLowerCase())) {
+            for (const keyword of apiKeywords) {
+                if (url.includes(keyword)) {
                     return true;
                 }
             }
@@ -1115,230 +670,566 @@
             return false;
         },
         
-        extractFileNameFromUrl(url) {
+        processBaiduResponse: function(responseText, requestUrl) {
             try {
-                const urlObj = new URL(url);
-                const pathname = urlObj.pathname;
-                const segments = pathname.split('/');
+                UTILS.info('处理百度网盘响应...');
                 
-                for (let i = segments.length - 1; i >= 0; i--) {
-                    const segment = segments[i];
-                    if (segment && segment.includes('.')) {
-                        const decoded = decodeURIComponent(segment);
-                        if (decoded.length < 100 && !decoded.includes('/')) {
-                            return decoded;
+                let jsonData;
+                try {
+                    jsonData = JSON.parse(responseText);
+                } catch (e) {
+                    UTILS.log('响应不是JSON格式，尝试提取URL');
+                    const links = [];
+                    UTILS.deepExtractLinksFromJson(responseText, links);
+                    if (links && links.length > 0) {
+                        UTILS.info(`从响应文本中提取到 ${links.length} 个链接`);
+                        IDM_TRIGGER.triggerMultipleDownloads(links);
+                    }
+                    return;
+                }
+                
+                UTILS.info('响应JSON:', JSON.stringify(jsonData).substring(0, 200));
+                
+                const links = [];
+                
+                if (jsonData.list && Array.isArray(jsonData.list)) {
+                    for (const item of jsonData.list) {
+                        if (item.dlink) {
+                            const fileName = item.server_filename || item.filename || item.name;
+                            const downloadUrl = item.dlink;
+                            
+                            if (downloadUrl && !links.every(l => l.url !== downloadUrl)) {
+                                links.push({
+                                    name: fileName || '百度网盘下载',
+                                    url: downloadUrl,
+                                    size: item.size || 0,
+                                    referer: window.location.href,
+                                    cookies: UTILS.getCookies()
+                                });
+                            }
                         }
                     }
                 }
                 
-                const fileName = urlObj.searchParams.get('filename') || 
-                                urlObj.searchParams.get('fname') ||
-                                urlObj.searchParams.get('name');
-                
-                if (fileName) {
-                    return decodeURIComponent(fileName);
+                if (jsonData.info && Array.isArray(jsonData.info)) {
+                    for (const item of jsonData.info) {
+                        if (item.dlink) {
+                            const fileName = item.server_filename || item.filename || item.name;
+                            const downloadUrl = item.dlink;
+                            
+                            if (downloadUrl && !links.some(l => l.url === downloadUrl)) {
+                                links.push({
+                                    name: fileName || '百度网盘下载',
+                                    url: downloadUrl,
+                                    size: item.size || 0,
+                                    referer: window.location.href,
+                                    cookies: UTILS.getCookies()
+                                });
+                            }
+                        }
+                    }
                 }
                 
-                return null;
+                UTILS.deepExtractLinksFromJson(jsonData, links);
+                
+                if (links.length > 0) {
+                    UTILS.info(`✓ 从百度API响应中提取到 ${links.length} 个下载链接:`);
+                    links.forEach((link, index) => {
+                        UTILS.info(`  ${index + 1}. ${link.name} - ${link.url.substring(0, 60)}...`);
+                    });
+                    
+                    IDM_TRIGGER.triggerMultipleDownloads(links);
+                } else {
+                    UTILS.log('响应中未找到下载链接');
+                }
+                
             } catch (e) {
-                return null;
+                UTILS.error('处理百度网盘响应失败:', e);
             }
         },
         
-        extractLinksFromJson(obj, links) {
-            if (!obj) return;
+        monitorDownloadButtons: function() {
+            UTILS.log('开始监控百度网盘下载按钮...');
             
-            if (typeof obj === 'string') {
-                if (this.isDownloadUrl(obj) && !links.some(l => l.url === obj)) {
-                    const fileName = this.extractFileNameFromUrl(obj);
-                    links.push({
-                        name: fileName || '夸克网盘下载',
-                        size: 0,
-                        url: obj,
-                        referer: window.location.href,
-                        cookies: UTILS.getCookies(),
-                        userAgent: CONFIG.userAgents.quark
+            const self = this;
+            
+            const observer = new MutationObserver(function(mutations) {
+                for (const mutation of mutations) {
+                    if (mutation.type === 'childList' || mutation.type === 'attributes') {
+                        self.hookDownloadButtons();
+                    }
+                }
+            });
+            
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['class', 'style']
+            });
+            
+            this.hookDownloadButtons();
+            
+            UTILS.log('百度网盘下载按钮监控已启用');
+        },
+        
+        hookDownloadButtons: function() {
+            const downloadSelectors = [
+                '.g-button-download',
+                '.wp-s-pan-btn--download',
+                '[class*="download"] button',
+                'button[class*="download"]',
+                'a[class*="download"]',
+                '.download-btn',
+                '[data-action="download"]'
+            ];
+            
+            for (const selector of downloadSelectors) {
+                const buttons = document.querySelectorAll(selector);
+                buttons.forEach(btn => {
+                    if (!btn.dataset.idmHooked) {
+                        btn.dataset.idmHooked = 'true';
+                        
+                        const originalOnClick = btn.onclick;
+                        
+                        btn.addEventListener('click', function(e) {
+                            UTILS.info('用户点击了下载按钮，等待API响应...');
+                            
+                            GM_notification({
+                                title: '网盘直链IDM助手',
+                                text: '已检测到下载操作，正在监听API响应...',
+                                timeout: 3000
+                            });
+                            
+                            if (originalOnClick) {
+                                return originalOnClick.apply(this, arguments);
+                            }
+                        }, true);
+                        
+                        UTILS.log('已Hook下载按钮:', selector);
+                    }
+                });
+            }
+        },
+        
+        addUI: function() {
+            const self = this;
+            
+            const addButton = function() {
+                if (document.getElementById('idm-helper-baidu-main')) return;
+                
+                const toolbarSelectors = [
+                    '.wp-s-pan-toolbar',
+                    '.g-dropdown-button-group',
+                    '[class*="toolbar"]',
+                    '[class*="action-bar"]'
+                ];
+                
+                let toolbar = null;
+                for (const selector of toolbarSelectors) {
+                    toolbar = document.querySelector(selector);
+                    if (toolbar) break;
+                }
+                
+                if (!toolbar) {
+                    const downloadBtn = document.querySelector('.g-button-download, .wp-s-pan-btn--download, [class*="download"] button');
+                    if (downloadBtn) {
+                        toolbar = downloadBtn.parentNode;
+                    }
+                }
+                
+                if (toolbar) {
+                    const idmBtn = document.createElement('button');
+                    idmBtn.id = 'idm-helper-baidu-main';
+                    idmBtn.className = 'g-button';
+                    idmBtn.innerHTML = '🔗 IDM下载助手';
+                    idmBtn.style.cssText = `
+                        margin-left: 8px;
+                        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                        border: none;
+                        color: white;
+                        padding: 8px 16px;
+                        text-align: center;
+                        text-decoration: none;
+                        display: inline-flex;
+                        align-items: center;
+                        font-size: 14px;
+                        cursor: pointer;
+                        border-radius: 4px;
+                        transition: all 0.3s ease;
+                    `;
+                    
+                    idmBtn.onmouseenter = function() {
+                        this.style.transform = 'scale(1.05)';
+                        this.style.boxShadow = '0 2px 8px rgba(102, 126, 234, 0.4)';
+                    };
+                    
+                    idmBtn.onmouseleave = function() {
+                        this.style.transform = 'scale(1)';
+                        this.style.boxShadow = 'none';
+                    };
+                    
+                    idmBtn.onclick = function() {
+                        GM_notification({
+                            title: '网盘直链IDM助手',
+                            text: '使用方法:\n\n1. 选择要下载的文件\n2. 点击网盘自带的"下载"按钮\n3. 脚本会自动捕获下载链接并触发IDM\n\n💡 提示: 点击"下载"按钮后，请查看弹出的下载面板',
+                            timeout: 10000
+                        });
+                    };
+                    
+                    toolbar.appendChild(idmBtn);
+                    UTILS.log('已添加IDM助手按钮到百度网盘工具栏');
+                }
+            };
+            
+            const observer = new MutationObserver(function(mutations) {
+                addButton();
+            });
+            
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true
+            });
+            
+            addButton();
+        }
+    };
+
+    const QUARK_NETDISK = {
+        name: '夸克网盘',
+        interceptedUrls: new Set(),
+        
+        isSupported: function() {
+            return window.location.hostname.includes('pan.quark.cn') || 
+                   window.location.hostname.includes('drive.quark.cn');
+        },
+        
+        init: function() {
+            UTILS.log('夸克网盘模块初始化');
+            this.interceptNetworkRequests();
+            this.addUI();
+            this.monitorDownloadButtons();
+        },
+        
+        interceptNetworkRequests: function() {
+            UTILS.log('开始拦截夸克网盘网络请求...');
+            
+            const self = this;
+            
+            const originalXHROpen = unsafeWindow.XMLHttpRequest.prototype.open;
+            const originalXHRSend = unsafeWindow.XMLHttpRequest.prototype.send;
+            const originalFetch = unsafeWindow.fetch;
+            
+            unsafeWindow.XMLHttpRequest.prototype.open = function(method, url) {
+                this._url = url;
+                this._method = method;
+                return originalXHROpen.apply(this, arguments);
+            };
+            
+            unsafeWindow.XMLHttpRequest.prototype.send = function(data) {
+                const selfXHR = this;
+                const url = this._url;
+                
+                if (url && self.isQuarkApiUrl(url)) {
+                    UTILS.info('拦截到夸克API请求 (XMLHttpRequest):', url.substring(0, 100));
+                    
+                    this.addEventListener('readystatechange', function() {
+                        if (this.readyState === 4) {
+                            try {
+                                const response = this.responseText;
+                                if (response) {
+                                    self.processQuarkResponse(response, url);
+                                }
+                            } catch (e) {
+                                UTILS.log('解析XMLHttpRequest响应失败:', e);
+                            }
+                        }
                     });
                 }
-                return;
-            }
+                
+                return originalXHRSend.apply(this, arguments);
+            };
             
-            if (Array.isArray(obj)) {
-                for (const item of obj) {
-                    this.extractLinksFromJson(item, links);
+            unsafeWindow.fetch = async function(url, options) {
+                const urlStr = typeof url === 'string' ? url : url.url;
+                
+                if (urlStr && self.isQuarkApiUrl(urlStr)) {
+                    UTILS.info('拦截到夸克API请求 (fetch):', urlStr.substring(0, 100));
                 }
-                return;
+                
+                const response = await originalFetch.apply(this, arguments);
+                
+                if (urlStr && self.isQuarkApiUrl(urlStr)) {
+                    try {
+                        const clonedResponse = response.clone();
+                        const text = await clonedResponse.text();
+                        
+                        if (text) {
+                            self.processQuarkResponse(text, urlStr);
+                        }
+                    } catch (e) {
+                        UTILS.log('解析fetch响应失败:', e);
+                    }
+                }
+                
+                return response;
+            };
+            
+            UTILS.log('夸克网盘网络请求拦截已启用');
+        },
+        
+        isQuarkApiUrl: function(url) {
+            if (!url) return false;
+            
+            const apiKeywords = [
+                '/download',
+                '/file/download',
+                '/share/download',
+                'download_url',
+                'get_downurl',
+                'aliyuncs.com',
+                'qiniucdn.com'
+            ];
+            
+            for (const keyword of apiKeywords) {
+                if (url.includes(keyword)) {
+                    return true;
+                }
             }
             
-            if (typeof obj === 'object') {
-                for (const key in obj) {
-                    const value = obj[key];
-                    
-                    if (key.toLowerCase().includes('download') || 
-                        key.toLowerCase().includes('url') || 
-                        key.toLowerCase().includes('link') ||
-                        key.toLowerCase().includes('dlink') ||
-                        key.toLowerCase().includes('download_url')) {
-                        if (typeof value === 'string' && this.isDownloadUrl(value) && !links.some(l => l.url === value)) {
-                            let fileName = obj.file_name || obj.filename || obj.name || obj.server_filename;
-                            if (!fileName) {
-                                fileName = this.extractFileNameFromUrl(value);
-                            }
-                            
+            return false;
+        },
+        
+        processQuarkResponse: function(responseText, requestUrl) {
+            try {
+                UTILS.info('处理夸克网盘响应...');
+                
+                let jsonData;
+                try {
+                    jsonData = JSON.parse(responseText);
+                } catch (e) {
+                    UTILS.log('响应不是JSON格式，尝试提取URL');
+                    const links = [];
+                    UTILS.deepExtractLinksFromJson(responseText, links);
+                    if (links && links.length > 0) {
+                        UTILS.info(`从响应文本中提取到 ${links.length} 个链接`);
+                        IDM_TRIGGER.triggerMultipleDownloads(links);
+                    }
+                    return;
+                }
+                
+                UTILS.info('响应JSON:', JSON.stringify(jsonData).substring(0, 200));
+                
+                const links = [];
+                
+                if (jsonData.data) {
+                    if (jsonData.data.download_url || jsonData.data.down_url || jsonData.data.url) {
+                        const downloadUrl = jsonData.data.download_url || jsonData.data.down_url || jsonData.data.url;
+                        const fileName = jsonData.data.file_name || jsonData.data.fname || jsonData.data.name;
+                        
+                        if (downloadUrl) {
                             links.push({
                                 name: fileName || '夸克网盘下载',
-                                size: obj.size || 0,
-                                url: value,
+                                url: downloadUrl,
+                                size: jsonData.data.size || 0,
                                 referer: window.location.href,
-                                cookies: UTILS.getCookies(),
-                                userAgent: CONFIG.userAgents.quark
+                                cookies: UTILS.getCookies()
                             });
                         }
                     }
                     
-                    this.extractLinksFromJson(value, links);
+                    if (jsonData.data.list || jsonData.data.files || Array.isArray(jsonData.data)) {
+                        const items = jsonData.data.list || jsonData.data.files || jsonData.data;
+                        for (const item of items) {
+                            if (item && (item.download_url || item.down_url || item.url)) {
+                                const downloadUrl = item.download_url || item.down_url || item.url;
+                                const fileName = item.file_name || item.fname || item.name;
+                                
+                                if (downloadUrl && !links.some(l => l.url === downloadUrl)) {
+                                    links.push({
+                                        name: fileName || '夸克网盘下载',
+                                        url: downloadUrl,
+                                        size: item.size || 0,
+                                        referer: window.location.href,
+                                        cookies: UTILS.getCookies()
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        },
-        
-        async processInterceptedLinks(links) {
-            if (!links || links.length === 0) return;
-            
-            UTILS.log('处理拦截到的下载链接:', links.length);
-            
-            for (const link of links) {
-                if (link.url) {
-                    GM_notification({
-                        title: '网盘直链IDM助手',
-                        text: `检测到下载链接: ${link.name}\n正在触发IDM下载...`,
-                        timeout: 3000
+                
+                UTILS.deepExtractLinksFromJson(jsonData, links);
+                
+                if (links.length > 0) {
+                    UTILS.info(`✓ 从夸克API响应中提取到 ${links.length} 个下载链接:`);
+                    links.forEach((link, index) => {
+                        UTILS.info(`  ${index + 1}. ${link.name} - ${link.url.substring(0, 60)}...`);
                     });
                     
-                    await IDM_TRIGGER.triggerDownload(
-                        link.url,
-                        link.referer,
-                        link.cookies,
-                        link.name,
-                        link.userAgent
-                    );
-                }
-            }
-        }
-    };
-
-    const ALIYUN_DRIVE = {
-        name: '阿里云盘',
-        domain: 'www.aliyundrive.com',
-        
-        isSupported: function() {
-            return window.location.hostname.includes('aliyundrive.com');
-        },
-        
-        getFileInfo: function() {
-            try {
-                const pathname = window.location.pathname;
-                
-                if (pathname.includes('/s/')) {
-                    return {
-                        type: 'share',
-                        shareId: pathname.split('/s/')[1]?.split('/')[0],
-                        url: window.location.href
-                    };
+                    IDM_TRIGGER.triggerMultipleDownloads(links);
+                } else {
+                    UTILS.log('响应中未找到下载链接');
                 }
                 
-                if (pathname.includes('/drive')) {
-                    return {
-                        type: 'main',
-                        url: window.location.href
-                    };
-                }
-                
-                return null;
             } catch (e) {
-                UTILS.error('获取阿里云盘文件信息失败:', e);
-                return null;
+                UTILS.error('处理夸克网盘响应失败:', e);
             }
         },
         
-        async getDownloadLink(fileInfo) {
-            UTILS.log('开始获取阿里云盘下载链接:', fileInfo);
+        monitorDownloadButtons: function() {
+            UTILS.log('开始监控夸克网盘下载按钮...');
             
-            try {
-                const downloadLinks = await QUARK_NETDISK.extractLinksFromPage();
-                if (downloadLinks && downloadLinks.length > 0) {
-                    return downloadLinks;
+            const self = this;
+            
+            const observer = new MutationObserver(function(mutations) {
+                for (const mutation of mutations) {
+                    if (mutation.type === 'childList' || mutation.type === 'attributes') {
+                        self.hookDownloadButtons();
+                    }
                 }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取阿里云盘下载链接失败:', e);
-                return null;
+            });
+            
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['class', 'style']
+            });
+            
+            this.hookDownloadButtons();
+            
+            UTILS.log('夸克网盘下载按钮监控已启用');
+        },
+        
+        hookDownloadButtons: function() {
+            const downloadSelectors = [
+                'button[class*="download"]',
+                '[class*="download"] button',
+                'a[class*="download"]',
+                '.download-btn',
+                '[data-action="download"]',
+                '[class*="action-bar"] button',
+                '.btn-download'
+            ];
+            
+            for (const selector of downloadSelectors) {
+                const buttons = document.querySelectorAll(selector);
+                buttons.forEach(btn => {
+                    if (!btn.dataset.idmHooked) {
+                        btn.dataset.idmHooked = 'true';
+                        
+                        const originalOnClick = btn.onclick;
+                        
+                        btn.addEventListener('click', function(e) {
+                            UTILS.info('用户点击了下载按钮，等待API响应...');
+                            
+                            GM_notification({
+                                title: '网盘直链IDM助手',
+                                text: '已检测到下载操作，正在监听API响应...',
+                                timeout: 3000
+                            });
+                            
+                            if (originalOnClick) {
+                                return originalOnClick.apply(this, arguments);
+                            }
+                        }, true);
+                        
+                        UTILS.log('已Hook下载按钮:', selector);
+                    }
+                });
             }
         },
         
         addUI: function() {
-            QUARK_NETDISK.addUI.call(this);
-        }
-    };
-
-    const PAN123 = {
-        name: '123网盘',
-        domain: 'www.123pan.com',
-        
-        isSupported: function() {
-            return window.location.hostname.includes('123pan.com');
-        },
-        
-        getFileInfo: function() {
-            try {
-                const pathname = window.location.pathname;
-                
-                if (pathname.includes('/s/')) {
-                    return {
-                        type: 'share',
-                        shareId: pathname.split('/s/')[1]?.split('/')[0],
-                        url: window.location.href
-                    };
-                }
-                
-                return null;
-            } catch (e) {
-                UTILS.error('获取123网盘文件信息失败:', e);
-                return null;
-            }
-        },
-        
-        async getDownloadLink(fileInfo) {
-            UTILS.log('开始获取123网盘下载链接:', fileInfo);
+            const self = this;
             
-            try {
-                const downloadLinks = await QUARK_NETDISK.extractLinksFromPage();
-                if (downloadLinks && downloadLinks.length > 0) {
-                    return downloadLinks;
+            const addButton = function() {
+                if (document.getElementById('idm-helper-quark-main')) return;
+                
+                const toolbarSelectors = [
+                    '[class*="toolbar"]',
+                    '[class*="action-bar"]',
+                    '[class*="header"]'
+                ];
+                
+                let toolbar = null;
+                for (const selector of toolbarSelectors) {
+                    toolbar = document.querySelector(selector);
+                    if (toolbar) break;
                 }
                 
-                return null;
-            } catch (e) {
-                UTILS.error('获取123网盘下载链接失败:', e);
-                return null;
-            }
-        },
-        
-        addUI: function() {
-            QUARK_NETDISK.addUI.call(this);
+                if (!toolbar) {
+                    const downloadBtn = document.querySelector('button[class*="download"], [class*="download"] button');
+                    if (downloadBtn) {
+                        toolbar = downloadBtn.parentNode;
+                    }
+                }
+                
+                if (toolbar) {
+                    const idmBtn = document.createElement('button');
+                    idmBtn.id = 'idm-helper-quark-main';
+                    idmBtn.innerHTML = '🔗 IDM下载助手';
+                    idmBtn.style.cssText = `
+                        margin-left: 8px;
+                        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                        border: none;
+                        color: white;
+                        padding: 8px 16px;
+                        text-align: center;
+                        text-decoration: none;
+                        display: inline-flex;
+                        align-items: center;
+                        font-size: 14px;
+                        cursor: pointer;
+                        border-radius: 4px;
+                        transition: all 0.3s ease;
+                    `;
+                    
+                    idmBtn.onmouseenter = function() {
+                        this.style.transform = 'scale(1.05)';
+                        this.style.boxShadow = '0 2px 8px rgba(102, 126, 234, 0.4)';
+                    };
+                    
+                    idmBtn.onmouseleave = function() {
+                        this.style.transform = 'scale(1)';
+                        this.style.boxShadow = 'none';
+                    };
+                    
+                    idmBtn.onclick = function() {
+                        GM_notification({
+                            title: '网盘直链IDM助手',
+                            text: '使用方法:\n\n1. 选择要下载的文件\n2. 点击网盘自带的"下载"按钮\n3. 脚本会自动捕获下载链接并触发IDM\n\n💡 提示: 点击"下载"按钮后，请查看弹出的下载面板',
+                            timeout: 10000
+                        });
+                    };
+                    
+                    toolbar.appendChild(idmBtn);
+                    UTILS.log('已添加IDM助手按钮到夸克网盘工具栏');
+                }
+            };
+            
+            const observer = new MutationObserver(function(mutations) {
+                addButton();
+            });
+            
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true
+            });
+            
+            addButton();
         }
     };
 
-    const PLATFORMS = [
-        BAIDU_NETDISK,
-        QUARK_NETDISK,
-        ALIYUN_DRIVE,
-        PAN123
-    ];
+    const PLATFORMS = [BAIDU_NETDISK, QUARK_NETDISK];
 
     function init() {
-        UTILS.log('网盘直链IDM助手初始化...');
+        UTILS.log('========================================');
+        UTILS.log('网盘直链IDM下载助手 v2.0.0');
+        UTILS.log('========================================');
         UTILS.log('当前URL:', window.location.href);
+        UTILS.log('运行模式:', 'document-start');
         
         let activePlatform = null;
         
@@ -1350,58 +1241,53 @@
         }
         
         if (activePlatform) {
-            UTILS.log('检测到支持的平台:', activePlatform.name);
+            UTILS.log('✓ 检测到支持的平台:', activePlatform.name);
             
-            activePlatform.addUI();
+            activePlatform.init();
             
+            UTILS.log('========================================');
             UTILS.log('平台初始化完成:', activePlatform.name);
+            UTILS.log('========================================');
             
-            GM_registerMenuCommand('手动触发下载', function() {
-                const fileInfo = activePlatform.getFileInfo();
-                if (fileInfo) {
-                    activePlatform.getDownloadLink(fileInfo).then(links => {
-                        if (links && links.length > 0) {
-                            links.forEach(async (link, index) => {
-                                await UTILS.sleep(index * 500);
-                                IDM_TRIGGER.triggerDownload(
-                                    link.url,
-                                    link.referer,
-                                    link.cookies,
-                                    link.name,
-                                    link.userAgent
-                                );
-                            });
-                        }
+            try {
+                GM_registerMenuCommand('🔧 启用/禁用自动触发', function() {
+                    const current = GM_getValue('autoTrigger', CONFIG.autoTrigger);
+                    const newValue = !current;
+                    GM_setValue('autoTrigger', newValue);
+                    CONFIG.autoTrigger = newValue;
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: `自动触发已${newValue ? '启用' : '禁用'}`,
+                        timeout: 3000
                     });
-                }
-            });
-            
-            GM_registerMenuCommand('设置自动触发', function() {
-                const current = GM_getValue('autoTrigger', CONFIG.autoTrigger);
-                const newValue = !current;
-                GM_setValue('autoTrigger', newValue);
-                CONFIG.autoTrigger = newValue;
-                GM_notification({
-                    title: '网盘直链IDM助手',
-                    text: `自动触发已${newValue ? '启用' : '禁用'}`,
-                    timeout: 3000
                 });
-            });
-            
-            GM_registerMenuCommand('调试信息', function() {
-                const info = {
-                    platform: activePlatform.name,
-                    url: window.location.href,
-                    autoTrigger: GM_getValue('autoTrigger', CONFIG.autoTrigger),
-                    cookies: UTILS.getCookies()
-                };
-                console.log('调试信息:', info);
-                GM_notification({
-                    title: '网盘直链IDM助手',
-                    text: `调试信息已输出到控制台`,
-                    timeout: 3000
+                
+                GM_registerMenuCommand('📋 显示调试信息', function() {
+                    const info = {
+                        platform: activePlatform.name,
+                        url: window.location.href,
+                        autoTrigger: GM_getValue('autoTrigger', CONFIG.autoTrigger),
+                        triggeredCount: IDM_TRIGGER.triggeredUrls.size
+                    };
+                    console.log('调试信息:', info);
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: `调试信息已输出到控制台\n\n平台: ${info.platform}\n自动触发: ${info.autoTrigger ? '启用' : '禁用'}\n已触发: ${info.triggeredCount} 个链接`,
+                        timeout: 5000
+                    });
                 });
-            });
+                
+                GM_registerMenuCommand('🔄 重置已触发链接', function() {
+                    IDM_TRIGGER.triggeredUrls.clear();
+                    GM_notification({
+                        title: '网盘直链IDM助手',
+                        text: '已重置已触发链接列表',
+                        timeout: 3000
+                    });
+                });
+            } catch (e) {
+                UTILS.log('注册菜单命令失败:', e);
+            }
             
         } else {
             UTILS.log('当前页面不支持任何网盘平台');
